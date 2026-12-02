@@ -80,9 +80,29 @@ app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
-    version: '2.0.4-solver-extended-deadline',
+    version: '2.0.5-remote-client-config',
     nodeVersion: process.version,
     platform: process.platform
+  });
+});
+
+// Remote InnerTube Client Config for instant zero-APK-update adaptability
+app.get('/api/client-config', (req, res) => {
+  res.set('Cache-Control', 'public, max-age=300');
+  res.json({
+    updatedAt: new Date().toISOString(),
+    primary: {
+      clientName: 'VISIONOS',
+      clientVersion: '1.02',
+      nameId: '101',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1',
+      osName: 'visionOS',
+      osVersion: '26.5.23O471'
+    },
+    searchClientVersion: '2.20261027.01.00',
+    fallbackHost: 'https://yt.chocolatemoo53.com'
   });
 });
 

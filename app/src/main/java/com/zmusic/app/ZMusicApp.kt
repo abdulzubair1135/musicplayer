@@ -22,12 +22,16 @@ class ZMusicApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        DirectStreamResolver.loadSavedConfig(this)
         repository = MusicRepository(this)
         playerController = MusicPlayerController.getInstance(this)
 
-        // Warm up YouTube visitorData, pre-fetch Home sections, and keep backend awake in parallel during splash
+        // Warm up YouTube visitorData, sync remote client config, pre-fetch Home sections, and ping Render
         appScope.launch {
             DirectStreamResolver.warmUp()
+        }
+        appScope.launch {
+            DirectStreamResolver.syncRemoteConfig(this@ZMusicApp)
         }
         appScope.launch {
             runCatching { repository.getOnlineDiscover(allowLong = false) }

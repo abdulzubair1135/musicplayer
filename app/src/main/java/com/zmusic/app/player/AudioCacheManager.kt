@@ -1,6 +1,8 @@
 package com.zmusic.app.player
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
@@ -18,20 +20,24 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import com.zmusic.app.data.model.Song
 import com.zmusic.app.data.provider.DirectStreamResolver
+import com.zmusic.app.data.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(UnstableApi::class)
 object AudioCacheManager {
     private const val TAG = "AudioCacheManager"
-    private const val CACHE_SIZE = 1024L * 1024 * 1024 // 1 GB local audio cache
-    private const val PRECACHE_BYTES = 3L * 1024 * 1024 // 3 MB per upcoming track for instant playback
+    const val MAX_CACHE_SIZE_BYTES = 1024L * 1024 * 1024 // 1 GB local audio cache
+    private const val WIFI_PRECACHE_BYTES = 3L * 1024 * 1024 // 3 MB per track on Wi-Fi
+    private const val CELLULAR_PRECACHE_BYTES = 1536L * 1024 // 1.5 MB per track on 4G/5G
+    private const val DATA_SAVER_PRECACHE_BYTES = 768L * 1024 // 768 KB in Data Saver mode
 
     private var simpleCache: SimpleCache? = null
     private var databaseProvider: StandaloneDatabaseProvider? = null
@@ -43,11 +49,48 @@ object AudioCacheManager {
         if (simpleCache == null) {
             val cacheDir = File(context.cacheDir, "zmusic_audio_cache")
             if (!cacheDir.exists()) cacheDir.mkdirs()
-            val evictor = LeastRecentlyUsedCacheEvictor(CACHE_SIZE)
+            val evictor = LeastRecentlyUsedCacheEvictor(MAX_CACHE_SIZE_BYTES)
             databaseProvider = StandaloneDatabaseProvider(context)
             simpleCache = SimpleCache(cacheDir, evictor, databaseProvider!!)
         }
         return simpleCache!!
+    }
+
+    suspend fun getCacheUsageBytes(context: Context): Long = withContext(Dispatchers.IO) {
+        try {
+            val cache = getCache(context)
+            cache.cacheSpace.coerceAtLeast(0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    suspend fun clearCache(context: Context): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val cache = getCache(context)
+            for (key in cache.keys.toList()) {
+                runCatching { cache.removeResource(key) }
+            }
+            DirectStreamResolver.clearStreamCache()
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear audio cache: ${e.message}", e)
+            false
+        }
+    }
+
+    private fun isUnmeteredNetwork(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun createHttpDataSourceFactory(): DefaultHttpDataSource.Factory {
@@ -87,13 +130,24 @@ object AudioCacheManager {
     }
 
     /**
-     * Pre-buffers the next 4 songs concurrently into the 1 GB local disk cache
-     * using stable cache keys so skips start with zero network latency.
+     * Network-aware smart pre-caching into 1 GB disk cache:
+     * - Data Saver ON: next 1 track, 768 KB
+     * - Mobile 4G/5G: next 1 track, 1.5 MB
+     * - Wi-Fi / Unmetered: next 4 tracks concurrently, 3 MB each
      */
     fun preCacheNextSongs(context: Context, queue: List<Song>, currentIndex: Int) {
         if (queue.isEmpty()) return
         scope.launch {
-            val nextSongs = queue.drop(currentIndex + 1).take(4)
+            val isDataSaver = AppSettings.getInstance(context).dataSaverMode.value
+            val isWifi = isUnmeteredNetwork(context)
+
+            val (maxSongs, precacheBytes) = when {
+                isDataSaver -> 1 to DATA_SAVER_PRECACHE_BYTES
+                isWifi -> 4 to WIFI_PRECACHE_BYTES
+                else -> 1 to CELLULAR_PRECACHE_BYTES
+            }
+
+            val nextSongs = queue.drop(currentIndex + 1).take(maxSongs)
             if (nextSongs.isEmpty()) return@launch
             val cache = getCache(context)
             val resolvingFactory = createResolvingUpstreamFactory(context)
@@ -109,9 +163,8 @@ object AudioCacheManager {
                     if (!activePrecacheKeys.add(key)) return@async
 
                     try {
-                        // Skip if already sufficiently cached (>= 512 KB on disk)
-                        val alreadyCached = cache.getCachedBytes(key, 0, PRECACHE_BYTES)
-                        if (alreadyCached >= 512L * 1024L) {
+                        val alreadyCached = cache.getCachedBytes(key, 0, precacheBytes)
+                        if (alreadyCached >= (precacheBytes / 2).coerceAtLeast(384L * 1024L)) {
                             return@async
                         }
 
@@ -124,7 +177,7 @@ object AudioCacheManager {
                         val dataSpec = DataSpec.Builder()
                             .setUri(uri)
                             .setKey(key)
-                            .setLength(PRECACHE_BYTES)
+                            .setLength(precacheBytes)
                             .build()
 
                         val cacheWriter = CacheWriter(
@@ -138,7 +191,7 @@ object AudioCacheManager {
                             null
                         )
                         cacheWriter.cache()
-                        Log.d(TAG, "Pre-cached track '${song.title}' ($key)")
+                        Log.d(TAG, "Pre-cached '${song.title}' (${precacheBytes / 1024}KB, wifi=$isWifi, saver=$isDataSaver)")
                     } catch (e: Exception) {
                         Log.d(TAG, "Pre-cache skipped for '${song.title}': ${e.message}")
                     } finally {

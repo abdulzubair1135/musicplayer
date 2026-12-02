@@ -25,6 +25,9 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Timelapse
 import androidx.compose.material3.AlertDialog
@@ -58,7 +61,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmusic.app.data.api.ApiConfig
+import com.zmusic.app.data.provider.DirectStreamResolver
 import com.zmusic.app.data.settings.AppSettings
+import com.zmusic.app.player.AudioCacheManager
 import com.zmusic.app.ui.theme.PrimaryPurple
 import com.zmusic.app.ui.theme.SurfaceDark
 import com.zmusic.app.ui.theme.TextPrimary
@@ -75,6 +80,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val appSettings = remember { AppSettings.getInstance(context) }
     val allowLongTracks by appSettings.allowLongTracks.collectAsState()
+    val dataSaverMode by appSettings.dataSaverMode.collectAsState()
     var rememberPosition by remember { mutableStateOf(true) }
 
     var currentServerUrl by remember { mutableStateOf(ApiConfig.BASE_URL) }
@@ -82,6 +88,11 @@ fun SettingsScreen(
     var isCheckingServer by remember { mutableStateOf(false) }
     var showServerDialog by remember { mutableStateOf(false) }
     var inputUrl by remember { mutableStateOf("") }
+    var cacheUsageBytes by remember { mutableStateOf(0L) }
+    var activeEngineLabel by remember {
+        mutableStateOf("${DirectStreamResolver.activeProfile.clientName} v${DirectStreamResolver.activeProfile.clientVersion}")
+    }
+    var isSyncingConfig by remember { mutableStateOf(false) }
 
     fun testServer(url: String) {
         scope.launch {
@@ -95,6 +106,7 @@ fun SettingsScreen(
 
     LaunchedEffect(Unit) {
         testServer(ApiConfig.BASE_URL)
+        cacheUsageBytes = AudioCacheManager.getCacheUsageBytes(context)
     }
 
     if (showServerDialog) {
@@ -272,6 +284,57 @@ fun SettingsScreen(
                     colors = SwitchDefaults.colors(checkedThumbColor = PrimaryPurple)
                 )
             }
+
+            // Data Saver Switch
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Speed,
+                    contentDescription = null,
+                    tint = PrimaryPurple,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Data Saver Pre-Caching", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (dataSaverMode) "Enabled • Minimal 768 KB pre-buffer (saves data)" else "Smart Auto • 1.5 MB on 4G/5G, 4×3 MB on Wi-Fi",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+                Switch(
+                    checked = dataSaverMode,
+                    onCheckedChange = { appSettings.setDataSaverMode(it) },
+                    colors = SwitchDefaults.colors(checkedThumbColor = PrimaryPurple)
+                )
+            }
+
+            // Remote Stream Engine Sync
+            SettingsItem(
+                icon = Icons.Default.Sync,
+                title = if (isSyncingConfig) "Syncing Stream Engine..." else "Sync Stream Engine Config",
+                subtitle = "Active Direct Profile: $activeEngineLabel • Tap to update from cloud",
+                onClick = {
+                    if (!isSyncingConfig) {
+                        scope.launch {
+                            isSyncingConfig = true
+                            val synced = DirectStreamResolver.syncRemoteConfig(context)
+                            activeEngineLabel = "${DirectStreamResolver.activeProfile.clientName} v${DirectStreamResolver.activeProfile.clientVersion}"
+                            isSyncingConfig = false
+                            Toast.makeText(
+                                context,
+                                if (synced) "Synced: $activeEngineLabel" else "Using built-in profile ($activeEngineLabel)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            )
         }
 
         // Section 3: Playback
@@ -333,6 +396,23 @@ fun SettingsScreen(
         // Section 6: Privacy & Data
         item {
             SettingsCategoryHeader(title = "PRIVACY & STORAGE")
+            val usedMbText = String.format(java.util.Locale.US, "%.1f MB", cacheUsageBytes / (1024.0 * 1024.0))
+            SettingsItem(
+                icon = Icons.Default.Storage,
+                title = "Clear Audio Cache",
+                subtitle = "$usedMbText / 1024 MB used • Tap to free storage",
+                onClick = {
+                    scope.launch {
+                        val cleared = AudioCacheManager.clearCache(context)
+                        cacheUsageBytes = AudioCacheManager.getCacheUsageBytes(context)
+                        Toast.makeText(
+                            context,
+                            if (cleared) "Audio cache cleared!" else "Unable to clear cache",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            )
             SettingsItem(
                 icon = Icons.Default.DeleteSweep,
                 title = "Clear Listening History",

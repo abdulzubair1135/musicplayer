@@ -1,5 +1,6 @@
 package com.zmusic.app.data.provider
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.zmusic.app.data.api.ApiConfig
@@ -7,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,11 +20,29 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
+ * Remotely updatable InnerTube client profile fetched from /api/client-config
+ * so YouTube version updates never require an APK rebuild.
+ */
+data class InnerTubeClientProfile(
+    val clientName: String = "VISIONOS",
+    val clientVersion: String = "1.02",
+    val nameId: String = "101",
+    val userAgent: String = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+    val deviceMake: String = "Apple",
+    val deviceModel: String = "RealityDevice17,1",
+    val osName: String = "visionOS",
+    val osVersion: String = "26.5.23O471",
+    val searchClientVersion: String = "2.20261027.01.00",
+    val fallbackHost: String = "https://yt.chocolatemoo53.com"
+)
+
+/**
  * Ultra-fast On-Device YouTube Audio Stream Resolver.
  *
  * Uses YouTube's VISIONOS InnerTube API directly from the phone's IP (~180-250ms),
  * eliminating slow cloud/Render hops and datacenter HTTP 403 blocks.
- * Falls back transparently to yt.chocolatemoo53.com or active backend if needed.
+ * Syncs client config remotely from backend /api/client-config and falls back
+ * transparently to secondary mirror / backend proxy if needed.
  */
 object DirectStreamResolver {
     private const val TAG = "DirectStreamResolver"
@@ -30,13 +50,21 @@ object DirectStreamResolver {
 
     private const val STREAM_CACHE_TTL_MS = 4 * 60 * 60 * 1000L + 30 * 60 * 1000L // 4.5 hours
     private const val VISITOR_CACHE_TTL_MS = 6 * 60 * 60 * 1000L // 6 hours
+    private const val PREFS_NAME = "zmusic_remote_client_config"
+    private const val KEY_SAVED_CONFIG = "client_config_json"
 
     private const val CHROME_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-    private const val VISIONOS_UA =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    @Volatile
+    var activeProfile: InnerTubeClientProfile = InnerTubeClientProfile()
+        private set
+
+    @Volatile
+    var secondaryProfile: InnerTubeClientProfile? = null
+        private set
 
     /**
      * Connection-pooled HTTP client shared across YouTube search and stream resolution
@@ -78,6 +106,90 @@ object DirectStreamResolver {
         streamCache.remove(videoId)
     }
 
+    fun clearStreamCache() {
+        streamCache.clear()
+    }
+
+    /** Loads any cached remote client config from disk immediately on startup. */
+    fun loadSavedConfig(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val json = prefs.getString(KEY_SAVED_CONFIG, null) ?: return
+            applyRemoteConfigJson(json)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load saved client config: ${e.message}")
+        }
+    }
+
+    /** Fetches latest client config from backend /api/client-config asynchronously. */
+    suspend fun syncRemoteConfig(context: Context): Boolean = withContext(Dispatchers.IO) {
+        val candidates = listOf(
+            ApiConfig.BASE_URL.trimEnd('/') + "/api/client-config",
+            ApiConfig.DEFAULT_CLOUD_URL.trimEnd('/') + "/api/client-config"
+        ).distinct()
+
+        for (url in candidates) {
+            try {
+                val req = Request.Builder().url(url).build()
+                sharedClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string() ?: ""
+                        if (applyRemoteConfigJson(body)) {
+                            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(KEY_SAVED_CONFIG, body)
+                                .apply()
+                            Log.i(TAG, "Synced remote config: ${activeProfile.clientName} v${activeProfile.clientVersion}")
+                            return@withContext true
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Remote config sync failed from $url: ${e.message}")
+            }
+        }
+        false
+    }
+
+    private fun applyRemoteConfigJson(rawJson: String): Boolean {
+        return try {
+            val root = JSONObject(rawJson)
+            val primaryObj = root.optJSONObject("primary") ?: return false
+            val searchVer = root.optString("searchClientVersion").takeIf { it.isNotBlank() }
+                ?: activeProfile.searchClientVersion
+            val fallbackHost = root.optString("fallbackHost").takeIf { it.startsWith("http") }
+                ?: activeProfile.fallbackHost
+
+            activeProfile = parseClientProfile(primaryObj, searchVer, fallbackHost)
+
+            val secObj = root.optJSONObject("secondary")
+            secondaryProfile = secObj?.let { parseClientProfile(it, searchVer, fallbackHost) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun parseClientProfile(
+        obj: JSONObject,
+        searchVer: String,
+        fallbackHost: String
+    ): InnerTubeClientProfile {
+        val def = InnerTubeClientProfile()
+        return InnerTubeClientProfile(
+            clientName = obj.optString("clientName").takeIf { it.isNotBlank() } ?: def.clientName,
+            clientVersion = obj.optString("clientVersion").takeIf { it.isNotBlank() } ?: def.clientVersion,
+            nameId = obj.optString("nameId").takeIf { it.isNotBlank() } ?: def.nameId,
+            userAgent = obj.optString("userAgent").takeIf { it.isNotBlank() } ?: def.userAgent,
+            deviceMake = obj.optString("deviceMake").takeIf { it.isNotBlank() } ?: def.deviceMake,
+            deviceModel = obj.optString("deviceModel").takeIf { it.isNotBlank() } ?: def.deviceModel,
+            osName = obj.optString("osName").takeIf { it.isNotBlank() } ?: def.osName,
+            osVersion = obj.optString("osVersion").takeIf { it.isNotBlank() } ?: def.osVersion,
+            searchClientVersion = searchVer,
+            fallbackHost = fallbackHost.trimEnd('/')
+        )
+    }
+
     /** Pre-fetches YouTube visitorData at app startup so the first song tap is instant. */
     fun warmUp() {
         bgScope.launch {
@@ -86,11 +198,11 @@ object DirectStreamResolver {
     }
 
     /** Pre-resolves top videoIds in parallel so tapping play has 0ms URL lookup delay. */
-    fun preResolve(videoIds: List<String>) {
-        if (videoIds.isEmpty()) return
+    fun preResolve(videoIds: List<String>, maxCount: Int = 4) {
+        if (videoIds.isEmpty() || maxCount <= 0) return
         bgScope.launch {
             getVisitorDataBlocking()
-            for (vid in videoIds.take(4)) {
+            for (vid in videoIds.take(maxCount)) {
                 val existing = streamCache[vid]
                 if (existing == null || System.currentTimeMillis() - existing.timestampMs >= STREAM_CACHE_TTL_MS) {
                     launch {
@@ -145,7 +257,7 @@ object DirectStreamResolver {
 
     /**
      * Resolves a direct GoogleVideo CDN audio stream URL synchronously (for Media3 ResolvingDataSource).
-     * Checks in-memory cache first (0ms), then VISIONOS InnerTube (~200ms), then fallbacks.
+     * Checks in-memory cache first (0ms), then primary & secondary InnerTube profiles, then fallbacks.
      */
     fun resolveStreamUrlBlocking(videoId: String): String {
         val now = System.currentTimeMillis()
@@ -157,46 +269,53 @@ object DirectStreamResolver {
 
         val lock = inFlightLocks.computeIfAbsent(videoId) { Any() }
         synchronized(lock) {
-            // Re-check inside per-videoId lock in case another thread just resolved it
             streamCache[videoId]?.let { cached ->
                 if (System.currentTimeMillis() - cached.timestampMs < STREAM_CACHE_TTL_MS) {
                     return cached.url
                 }
             }
 
-            // 1. Primary: Direct VISIONOS InnerTube on phone IP (~200ms)
-            val visionUrl = fetchViaVisionOS(videoId)
-            if (!visionUrl.isNullOrBlank()) {
-                if (streamCache.size > 400) {
-                    streamCache.clear()
-                }
-                streamCache[videoId] = CachedStream(visionUrl, System.currentTimeMillis())
-                return visionUrl
+            // 1. Primary: Active InnerTube profile (VISIONOS or remotely updated config, ~200ms)
+            val primaryUrl = fetchViaInnerTubeProfile(videoId, activeProfile)
+            if (!primaryUrl.isNullOrBlank()) {
+                if (streamCache.size > 400) streamCache.clear()
+                streamCache[videoId] = CachedStream(primaryUrl, System.currentTimeMillis())
+                return primaryUrl
             }
 
-            // 2. Fallback: Use local/LAN backend if available (fast), else direct CDN mirror
+            // 2. Secondary remote profile (if configured by /api/client-config)
+            secondaryProfile?.let { sec ->
+                val secUrl = fetchViaInnerTubeProfile(videoId, sec)
+                if (!secUrl.isNullOrBlank()) {
+                    streamCache[videoId] = CachedStream(secUrl, System.currentTimeMillis())
+                    return secUrl
+                }
+            }
+
+            // 3. Fallback: Local/LAN backend if active, else CDN mirror
             if (ApiConfig.isLocalOrCustomActive()) {
                 val base = ApiConfig.BASE_URL.trimEnd('/')
                 return "$base/api/stream/$videoId"
             }
 
-            return "https://yt.chocolatemoo53.com/latest_version?id=$videoId&itag=140"
+            val mirror = activeProfile.fallbackHost.trimEnd('/')
+            return "$mirror/latest_version?id=$videoId&itag=140"
         }
     }
 
-    private fun fetchViaVisionOS(videoId: String): String? {
+    private fun fetchViaInnerTubeProfile(videoId: String, profile: InnerTubeClientProfile): String? {
         val visitor = getVisitorDataBlocking() ?: return null
         val t0 = System.currentTimeMillis()
         return try {
             val payload = JSONObject().apply {
                 put("context", JSONObject().apply {
                     put("client", JSONObject().apply {
-                        put("clientName", "VISIONOS")
-                        put("clientVersion", "1.02")
-                        put("deviceMake", "Apple")
-                        put("deviceModel", "RealityDevice17,1")
-                        put("osName", "visionOS")
-                        put("osVersion", "26.5.23O471")
+                        put("clientName", profile.clientName)
+                        put("clientVersion", profile.clientVersion)
+                        put("deviceMake", profile.deviceMake)
+                        put("deviceModel", profile.deviceModel)
+                        put("osName", profile.osName)
+                        put("osVersion", profile.osVersion)
                         put("hl", "en")
                         put("gl", "IN")
                         put("visitorData", visitor)
@@ -210,9 +329,9 @@ object DirectStreamResolver {
             val req = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
-                .header("User-Agent", VISIONOS_UA)
-                .header("X-YouTube-Client-Name", "101")
-                .header("X-YouTube-Client-Version", "1.02")
+                .header("User-Agent", profile.userAgent)
+                .header("X-YouTube-Client-Name", profile.nameId)
+                .header("X-YouTube-Client-Version", profile.clientVersion)
                 .header("Origin", "https://www.youtube.com")
                 .header("X-Goog-Visitor-Id", visitor)
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -220,29 +339,28 @@ object DirectStreamResolver {
 
             sharedClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    Log.w(TAG, "VISIONOS player HTTP ${resp.code} for $videoId")
+                    Log.w(TAG, "${profile.clientName} player HTTP ${resp.code} for $videoId")
                     return null
                 }
                 val body = resp.body?.string() ?: return null
                 val root = JSONObject(body)
                 val status = root.optJSONObject("playabilityStatus")?.optString("status")
                 if (status != "OK") {
-                    Log.w(TAG, "VISIONOS playability $status for $videoId")
+                    Log.w(TAG, "${profile.clientName} playability $status for $videoId")
                     return null
                 }
 
                 val streaming = root.optJSONObject("streamingData") ?: return null
-                val adaptive = streaming.optJSONArray("adaptiveFormats")
-                val chosenUrl = pickBestAudioUrl(adaptive)
+                val chosenUrl = pickBestAudioUrl(streaming.optJSONArray("adaptiveFormats"))
                     ?: pickBestAudioUrl(streaming.optJSONArray("formats"))
 
                 if (!chosenUrl.isNullOrBlank()) {
-                    Log.i(TAG, "Resolved $videoId directly via VISIONOS in ${System.currentTimeMillis() - t0}ms")
+                    Log.i(TAG, "Resolved $videoId directly via ${profile.clientName} in ${System.currentTimeMillis() - t0}ms")
                 }
                 chosenUrl
             }
         } catch (e: Exception) {
-            Log.w(TAG, "VISIONOS resolve failed for $videoId: ${e.message}")
+            Log.w(TAG, "${profile.clientName} resolve failed for $videoId: ${e.message}")
             null
         }
     }

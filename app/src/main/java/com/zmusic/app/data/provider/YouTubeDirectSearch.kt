@@ -69,7 +69,7 @@ object YouTubeDirectSearch {
                 put("context", JSONObject().apply {
                     put("client", JSONObject().apply {
                         put("clientName", "WEB")
-                        put("clientVersion", "2.20261027.01.00")
+                        put("clientVersion", DirectStreamResolver.activeProfile.searchClientVersion)
                         put("hl", "en")
                         put("gl", "IN")
                     })
