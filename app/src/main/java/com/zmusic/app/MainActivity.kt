@@ -67,6 +67,8 @@ import com.zmusic.app.ui.theme.SurfaceDark
 import com.zmusic.app.ui.theme.TextPrimary
 import com.zmusic.app.ui.theme.TextSecondary
 import com.zmusic.app.ui.theme.ZMusicTheme
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -163,8 +165,12 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(isNetworkAvailable, allowLongTracks) {
             if (isNetworkAvailable) {
                 try {
-                    onlineDiscover = repository.getOnlineDiscover(allowLong = allowLongTracks)
-                    onlineTrending = repository.getOnlineTrending(allowLong = allowLongTracks)
+                    coroutineScope {
+                        val discoverDeferred = async { repository.getOnlineDiscover(allowLong = allowLongTracks) }
+                        val trendingDeferred = async { repository.getOnlineTrending(allowLong = allowLongTracks) }
+                        onlineDiscover = discoverDeferred.await()
+                        onlineTrending = trendingDeferred.await()
+                    }
                 } catch (e: Exception) {
                     onlineDiscover = emptyList()
                     onlineTrending = emptyList()

@@ -48,7 +48,9 @@ import com.zmusic.app.ui.theme.BackgroundDark
 import com.zmusic.app.ui.theme.PrimaryPurple
 import com.zmusic.app.ui.theme.SecondaryCyan
 import com.zmusic.app.ui.theme.TextSecondary
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun AppSplashScreen(
@@ -80,16 +82,22 @@ fun AppSplashScreen(
             // Audio hardware busy or silent mode
         }
 
-        scale.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 800, easing = FastOutSlowInEasing)
-        )
-        alpha.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 600)
-        )
+        coroutineScope {
+            launch {
+                scale.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing)
+                )
+            }
+            launch {
+                alpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 450)
+                )
+            }
+        }
 
-        delay(1100) // Keep on screen for full experience
+        delay(550) // Crisp splash while Home data & stream engine warm up in background
         onFinished()
     }
 

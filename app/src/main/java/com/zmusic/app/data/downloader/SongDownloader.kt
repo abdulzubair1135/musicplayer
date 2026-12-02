@@ -55,10 +55,12 @@ class DownloadWorker(
                 val file = File(dir, "${videoId}.mp3")
 
                 if (!file.exists()) {
-                    val streamUrl = com.zmusic.app.data.api.ZMusicApiService.streamUrl(videoId)
+                    val streamUrl = com.zmusic.app.data.provider.DirectStreamResolver.resolveStreamUrlBlocking(videoId)
                     val connection = URL(streamUrl).openConnection() as HttpURLConnection
-                    connection.connectTimeout = 30_000
-                    connection.readTimeout    = 120_000
+                    connection.setRequestProperty("User-Agent", "Z-Music/1.0")
+                    connection.instanceFollowRedirects = true
+                    connection.connectTimeout = 15_000
+                    connection.readTimeout    = 60_000
                     connection.connect()
 
                     connection.inputStream.use { input ->

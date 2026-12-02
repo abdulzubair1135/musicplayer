@@ -162,29 +162,17 @@ class MusicPlayerController private constructor(private val context: Context) {
                 // If this online song failed and hasn't been retried yet with alternate endpoint:
                 if (current != null && !vid.isNullOrBlank() && lastFailedVideoId != vid) {
                     lastFailedVideoId = vid
+                    com.zmusic.app.data.provider.DirectStreamResolver.invalidate(vid)
                     _isBuffering.value = true
-                    // Try alternate source: if failed on direct chocolate, try backend stream, or vice versa
                     val currentUri = controller.currentMediaItem?.localConfiguration?.uri?.toString() ?: ""
                     val alternateUri = if (currentUri.contains("chocolatemoo53.com")) {
-                        val base = com.zmusic.app.data.api.ApiConfig.BASE_URL.trimEnd('/')
-                        android.net.Uri.parse("$base/api/stream/$vid")
+                        android.net.Uri.parse(com.zmusic.app.data.api.ZMusicApiService.backendStreamUrl(vid))
                     } else {
                         android.net.Uri.parse("https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=140")
                     }
 
                     android.util.Log.d("MusicPlayerController", "Retrying song with alternate stream: $alternateUri")
-                    val metadata = androidx.media3.common.MediaMetadata.Builder()
-                        .setTitle(current.title)
-                        .setArtist(current.artist)
-                        .setAlbumTitle(current.album)
-                        .setArtworkUri(current.artworkUri?.let { android.net.Uri.parse(it) })
-                        .build()
-
-                    val retryItem = androidx.media3.common.MediaItem.Builder()
-                        .setMediaId(current.id.toString())
-                        .setUri(alternateUri)
-                        .setMediaMetadata(metadata)
-                        .build()
+                    val retryItem = buildMediaItem(current, overrideUri = alternateUri)
 
                     val currentIndex = controller.currentMediaItemIndex.coerceAtLeast(0)
                     controller.replaceMediaItem(currentIndex, retryItem)
@@ -225,6 +213,36 @@ class MusicPlayerController private constructor(private val context: Context) {
         progressUpdateJob?.cancel()
     }
 
+    private fun buildMediaItem(song: Song, overrideUri: Uri? = null): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(song.title)
+            .setArtist(song.artist)
+            .setAlbumTitle(song.album)
+            .setArtworkUri(song.artworkUri?.let { Uri.parse(it) })
+            .build()
+
+        val vid = song.videoId
+        val playbackUri = overrideUri ?: if (song.sourceType == com.zmusic.app.data.model.SourceType.ONLINE || !vid.isNullOrBlank()) {
+            if (!vid.isNullOrBlank()) {
+                Uri.parse(com.zmusic.app.data.provider.DirectStreamResolver.virtualUri(vid))
+            } else {
+                Uri.parse(song.streamUri ?: song.contentUri)
+            }
+        } else {
+            Uri.parse(song.contentUri)
+        }
+
+        val builder = MediaItem.Builder()
+            .setMediaId(song.id.toString())
+            .setUri(playbackUri)
+            .setMediaMetadata(metadata)
+
+        if (!vid.isNullOrBlank()) {
+            builder.setCustomCacheKey(com.zmusic.app.data.provider.DirectStreamResolver.cacheKey(vid))
+        }
+        return builder.build()
+    }
+
     fun playQueue(songs: List<Song>, startIndex: Int = 0) {
         if (songs.isEmpty()) return
         val controller = mediaController ?: return
@@ -247,30 +265,7 @@ class MusicPlayerController private constructor(private val context: Context) {
         songMap.clear()
         sanitizedSongs.forEach { songMap[it.id.toString()] = it }
 
-        val mediaItems = sanitizedSongs.map { song ->
-            val metadata = MediaMetadata.Builder()
-                .setTitle(song.title)
-                .setArtist(song.artist)
-                .setAlbumTitle(song.album)
-                .setArtworkUri(song.artworkUri?.let { Uri.parse(it) })
-                .build()
-
-            val playbackUri = if (song.sourceType == com.zmusic.app.data.model.SourceType.ONLINE || !song.videoId.isNullOrBlank()) {
-                if (!song.videoId.isNullOrBlank()) {
-                    Uri.parse(com.zmusic.app.data.api.ZMusicApiService.streamUrl(song.videoId!!))
-                } else {
-                    Uri.parse(song.streamUri ?: song.contentUri)
-                }
-            } else {
-                Uri.parse(song.contentUri)
-            }
-
-            MediaItem.Builder()
-                .setMediaId(song.id.toString())
-                .setUri(playbackUri)
-                .setMediaMetadata(metadata)
-                .build()
-        }
+        val mediaItems = sanitizedSongs.map { buildMediaItem(it) }
 
         controller.setMediaItems(mediaItems, actualIndex, 0L)
         controller.prepare()
@@ -298,30 +293,7 @@ class MusicPlayerController private constructor(private val context: Context) {
 
         val currentPlayingIndex = reordered.indexOfFirst { it.id == current.id || (!it.videoId.isNullOrBlank() && it.videoId == current.videoId) }.coerceAtLeast(0)
 
-        val mediaItems = reordered.map { song ->
-            val metadata = MediaMetadata.Builder()
-                .setTitle(song.title)
-                .setArtist(song.artist)
-                .setAlbumTitle(song.album)
-                .setArtworkUri(song.artworkUri?.let { Uri.parse(it) })
-                .build()
-
-            val playbackUri = if (song.sourceType == com.zmusic.app.data.model.SourceType.ONLINE || !song.videoId.isNullOrBlank()) {
-                if (!song.videoId.isNullOrBlank()) {
-                    Uri.parse(com.zmusic.app.data.api.ZMusicApiService.streamUrl(song.videoId!!))
-                } else {
-                    Uri.parse(song.streamUri ?: song.contentUri)
-                }
-            } else {
-                Uri.parse(song.contentUri)
-            }
-
-            MediaItem.Builder()
-                .setMediaId(song.id.toString())
-                .setUri(playbackUri)
-                .setMediaMetadata(metadata)
-                .build()
-        }
+        val mediaItems = reordered.map { buildMediaItem(it) }
 
         val currentPosition = controller.currentPosition
         val isPlaying = controller.isPlaying
@@ -357,30 +329,7 @@ class MusicPlayerController private constructor(private val context: Context) {
         val updatedQueue = _currentQueue.value + uniqueSongs
         _currentQueue.value = updatedQueue
 
-        val newMediaItems = uniqueSongs.map { song ->
-            val metadata = MediaMetadata.Builder()
-                .setTitle(song.title)
-                .setArtist(song.artist)
-                .setAlbumTitle(song.album)
-                .setArtworkUri(song.artworkUri?.let { Uri.parse(it) })
-                .build()
-
-            val playbackUri = if (song.sourceType == com.zmusic.app.data.model.SourceType.ONLINE || !song.videoId.isNullOrBlank()) {
-                if (!song.videoId.isNullOrBlank()) {
-                    Uri.parse(com.zmusic.app.data.api.ZMusicApiService.streamUrl(song.videoId!!))
-                } else {
-                    Uri.parse(song.streamUri ?: song.contentUri)
-                }
-            } else {
-                Uri.parse(song.contentUri)
-            }
-
-            MediaItem.Builder()
-                .setMediaId(song.id.toString())
-                .setUri(playbackUri)
-                .setMediaMetadata(metadata)
-                .build()
-        }
+        val newMediaItems = uniqueSongs.map { buildMediaItem(it) }
 
         controller.addMediaItems(newMediaItems)
         val currentIndex = controller.currentMediaItemIndex

@@ -100,9 +100,13 @@ interface ZMusicApiService {
                 .create(ZMusicApiService::class.java)
         }
 
-        /** Build the full streaming URL for a given videoId */
+        /** Build the streaming URI for a given videoId (routes via on-device DirectStreamResolver + SimpleCache) */
         fun streamUrl(videoId: String): String {
-            // Direct audio stream endpoint from active backend (supports full Range/206 seek)
+            return com.zmusic.app.data.provider.DirectStreamResolver.virtualUri(videoId)
+        }
+
+        /** Direct backend stream URL fallback */
+        fun backendStreamUrl(videoId: String): String {
             val base = ApiConfig.BASE_URL.trimEnd('/')
             return "$base/api/stream/$videoId"
         }

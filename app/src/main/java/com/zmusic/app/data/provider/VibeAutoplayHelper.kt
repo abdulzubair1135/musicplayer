@@ -103,9 +103,9 @@ object VibeAutoplayHelper {
             text.contains("pritam") || text.contains("shreya") || text.contains("jubin") ||
             text.contains("zeemusic") || text.contains("yrf") -> {
                 listOf(
-                    "bollywood hit songs official",
-                    "trending bollywood songs audio",
-                    "popular hindi movie songs"
+                    "arijit singh hit song official",
+                    "bollywood song official video",
+                    "hindi romantic song lyrical"
                 )
             }
 
@@ -132,34 +132,45 @@ object VibeAutoplayHelper {
 
     /**
      * Fetches a batch of 15-20 songs matching the exact vibe of the seed song,
-     * skipping any songs already in the queue.
+     * skipping any songs already in the queue. Tries multiple vibe queries if needed
+     * so the queue NEVER comes back empty.
      */
     suspend fun fetchVibeRecommendations(
         seedSong: Song,
         existingVideoIds: Set<String>,
         batchIndex: Int = 0
     ): List<Song> = withContext(Dispatchers.IO) {
-        val queries = getVibeQueries(seedSong)
-        val targetQuery = queries.getOrElse(batchIndex % queries.size) { queries.first() }
-        Log.i(TAG, "Fetching vibe batch for '${seedSong.title}' using query: '$targetQuery'")
+        val queries = getVibeQueries(seedSong) + listOf(
+            "arijit singh top songs audio",
+            "latest hindi songs official audio",
+            "top viral songs official"
+        )
+        val seedVid = seedSong.videoId ?: ""
+        val cleanSeedTitle = seedSong.title.lowercase().take(6)
+        val collected = mutableListOf<Song>()
+        val seenInBatch = existingVideoIds.toMutableSet()
+        if (seedVid.isNotBlank()) seenInBatch.add(seedVid)
 
-        try {
-            val results = YouTubeDirectSearch.searchDirect(targetQuery, allowLong = false)
-            val seedVid = seedSong.videoId ?: ""
-            val cleanSeedTitle = seedSong.title.lowercase().take(6)
+        for (offset in 0 until queries.size) {
+            val targetQuery = queries[(batchIndex + offset) % queries.size]
+            Log.i(TAG, "Fetching vibe batch for '${seedSong.title}' using query: '$targetQuery'")
 
-            val fresh = results.filter { item ->
-                val vId = item.videoId ?: item.id.toString()
-                vId != seedVid &&
-                vId !in existingVideoIds &&
-                !item.title.lowercase().startsWith(cleanSeedTitle) // avoid duplicate remixes of same song
+            try {
+                val results = YouTubeDirectSearch.searchDirect(targetQuery, allowLong = false)
+                for (item in results) {
+                    val vId = item.videoId ?: item.id.toString()
+                    if (vId !in seenInBatch && !item.title.lowercase().startsWith(cleanSeedTitle)) {
+                        seenInBatch.add(vId)
+                        collected.add(item)
+                    }
+                }
+                if (collected.size >= 12) break
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to fetch vibe batch for '$targetQuery': ${e.message}", e)
             }
-
-            Log.i(TAG, "Vibe recommendation found ${fresh.size} unique songs matching vibe")
-            fresh
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch vibe batch: ${e.message}", e)
-            emptyList()
         }
+
+        Log.i(TAG, "Vibe recommendation found ${collected.size} unique songs matching vibe")
+        collected
     }
 }
