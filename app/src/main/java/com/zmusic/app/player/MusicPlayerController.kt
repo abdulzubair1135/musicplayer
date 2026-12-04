@@ -73,6 +73,8 @@ class MusicPlayerController private constructor(private val context: Context) {
     private var songMap = mutableMapOf<String, Song>()
     private var progressUpdateJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var pendingPlayQueue: Pair<List<Song>, Int>? = null
+    private var isConnecting = false
 
     /** Callback invoked when queue has <= 3 remaining songs so continuous vibe songs are auto-fetched */
     var onAutoRefillNeeded: ((Song, List<Song>) -> Unit)? = null
@@ -82,16 +84,29 @@ class MusicPlayerController private constructor(private val context: Context) {
     }
 
     private fun initializeController() {
-        val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        controllerFuture = MediaController.Builder(context, sessionToken).buildAsync()
-        controllerFuture?.addListener({
-            try {
-                mediaController = controllerFuture?.get()
-                setupPlayerListener()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }, MoreExecutors.directExecutor())
+        if (isConnecting) return
+        isConnecting = true
+        try {
+            val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+            val future = MediaController.Builder(context, sessionToken).buildAsync()
+            controllerFuture = future
+            future.addListener({
+                isConnecting = false
+                try {
+                    mediaController = future.get()
+                    setupPlayerListener()
+                    pendingPlayQueue?.let { (songs, index) ->
+                        pendingPlayQueue = null
+                        playQueue(songs, index)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }, MoreExecutors.directExecutor())
+        } catch (t: Throwable) {
+            isConnecting = false
+            t.printStackTrace()
+        }
     }
 
     private fun setupPlayerListener() {
@@ -159,23 +174,27 @@ class MusicPlayerController private constructor(private val context: Context) {
 
                 val current = _currentSong.value
                 val vid = current?.videoId
-                // If this online song failed and hasn't been retried yet with alternate endpoint:
+                // If this online song failed and hasn't been retried yet with secondary IOS/backend stream:
                 if (current != null && !vid.isNullOrBlank() && lastFailedVideoId != vid) {
                     lastFailedVideoId = vid
                     com.zmusic.app.data.provider.DirectStreamResolver.invalidate(vid)
                     _isBuffering.value = true
                     val currentUri = controller.currentMediaItem?.localConfiguration?.uri?.toString() ?: ""
-                    val alternateUri = if (currentUri.contains("chocolatemoo53.com")) {
+                    val alternateUri = if (currentUri.contains("fallback=1")) {
                         android.net.Uri.parse(com.zmusic.app.data.api.ZMusicApiService.backendStreamUrl(vid))
                     } else {
-                        android.net.Uri.parse("https://yt.chocolatemoo53.com/latest_version?id=$vid&itag=140")
+                        android.net.Uri.parse("${com.zmusic.app.data.provider.DirectStreamResolver.virtualUri(vid)}?fallback=1")
                     }
 
                     android.util.Log.d("MusicPlayerController", "Retrying song with alternate stream: $alternateUri")
                     val retryItem = buildMediaItem(current, overrideUri = alternateUri)
 
-                    val currentIndex = controller.currentMediaItemIndex.coerceAtLeast(0)
-                    controller.replaceMediaItem(currentIndex, retryItem)
+                    val currentIndex = controller.currentMediaItemIndex
+                    if (currentIndex in 0 until controller.mediaItemCount) {
+                        controller.replaceMediaItem(currentIndex, retryItem)
+                    } else {
+                        controller.setMediaItem(retryItem)
+                    }
                     controller.prepare()
                     controller.play()
                     return
@@ -188,7 +207,7 @@ class MusicPlayerController private constructor(private val context: Context) {
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     android.widget.Toast.makeText(
                         context,
-                        "Unable to stream '${current?.title ?: "song"}'. Video format restricted.",
+                        "Unable to stream '${current?.title ?: "song"}'. Please check connection.",
                         android.widget.Toast.LENGTH_LONG
                     ).show()
                 }
@@ -245,7 +264,14 @@ class MusicPlayerController private constructor(private val context: Context) {
 
     fun playQueue(songs: List<Song>, startIndex: Int = 0) {
         if (songs.isEmpty()) return
-        val controller = mediaController ?: return
+        val controller = mediaController
+        if (controller == null || !controller.isConnected) {
+            pendingPlayQueue = songs to startIndex
+            _currentSong.value = songs.getOrNull(startIndex) ?: songs.first()
+            _isBuffering.value = true
+            initializeController()
+            return
+        }
 
         val targetSong = songs.getOrNull(startIndex) ?: songs.first()
         val isTargetOnline = targetSong.sourceType == com.zmusic.app.data.model.SourceType.ONLINE || !targetSong.videoId.isNullOrBlank()

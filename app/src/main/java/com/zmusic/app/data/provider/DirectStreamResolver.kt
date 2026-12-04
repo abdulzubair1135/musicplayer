@@ -32,17 +32,30 @@ data class InnerTubeClientProfile(
     val deviceModel: String = "RealityDevice17,1",
     val osName: String = "visionOS",
     val osVersion: String = "26.5.23O471",
-    val searchClientVersion: String = "2.20261027.01.00",
-    val fallbackHost: String = "https://yt.chocolatemoo53.com"
-)
+    val searchClientVersion: String = "2.20261027.01.00"
+) {
+    companion object {
+        fun defaultIosFallback(searchVer: String = "2.20261027.01.00") = InnerTubeClientProfile(
+            clientName = "IOS",
+            clientVersion = "20.03.02",
+            nameId = "5",
+            userAgent = "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)",
+            deviceMake = "Apple",
+            deviceModel = "iPhone16,2",
+            osName = "iPhone",
+            osVersion = "18.2.1.22C161",
+            searchClientVersion = searchVer
+        )
+    }
+}
 
 /**
  * Ultra-fast On-Device YouTube Audio Stream Resolver.
  *
- * Uses YouTube's VISIONOS InnerTube API directly from the phone's IP (~180-250ms),
- * eliminating slow cloud/Render hops and datacenter HTTP 403 blocks.
- * Syncs client config remotely from backend /api/client-config and falls back
- * transparently to secondary mirror / backend proxy if needed.
+ * Priority chain:
+ * 1. Primary InnerTube profile (VISIONOS / remotely synced profile, ~180-250ms)
+ * 2. Built-in IOS InnerTube fallback (~200ms, eliminates dead mirrors)
+ * 3. Active backend /api/stream/:videoId proxy fallback
  */
 object DirectStreamResolver {
     private const val TAG = "DirectStreamResolver"
@@ -63,13 +76,9 @@ object DirectStreamResolver {
         private set
 
     @Volatile
-    var secondaryProfile: InnerTubeClientProfile? = null
+    var secondaryProfile: InnerTubeClientProfile = InnerTubeClientProfile.defaultIosFallback()
         private set
 
-    /**
-     * Connection-pooled HTTP client shared across YouTube search and stream resolution
-     * so TLS/HTTP2 sockets stay warm and zero time is wasted on repeated handshakes.
-     */
     val sharedClient: OkHttpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -110,7 +119,6 @@ object DirectStreamResolver {
         streamCache.clear()
     }
 
-    /** Loads any cached remote client config from disk immediately on startup. */
     fun loadSavedConfig(context: Context) {
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -121,7 +129,6 @@ object DirectStreamResolver {
         }
     }
 
-    /** Fetches latest client config from backend /api/client-config asynchronously. */
     suspend fun syncRemoteConfig(context: Context): Boolean = withContext(Dispatchers.IO) {
         val candidates = listOf(
             ApiConfig.BASE_URL.trimEnd('/') + "/api/client-config",
@@ -157,24 +164,21 @@ object DirectStreamResolver {
             val primaryObj = root.optJSONObject("primary") ?: return false
             val searchVer = root.optString("searchClientVersion").takeIf { it.isNotBlank() }
                 ?: activeProfile.searchClientVersion
-            val fallbackHost = root.optString("fallbackHost").takeIf { it.startsWith("http") }
-                ?: activeProfile.fallbackHost
 
-            activeProfile = parseClientProfile(primaryObj, searchVer, fallbackHost)
-
+            activeProfile = parseClientProfile(primaryObj, searchVer)
             val secObj = root.optJSONObject("secondary")
-            secondaryProfile = secObj?.let { parseClientProfile(it, searchVer, fallbackHost) }
+            secondaryProfile = if (secObj != null) {
+                parseClientProfile(secObj, searchVer)
+            } else {
+                InnerTubeClientProfile.defaultIosFallback(searchVer)
+            }
             true
         } catch (_: Exception) {
             false
         }
     }
 
-    private fun parseClientProfile(
-        obj: JSONObject,
-        searchVer: String,
-        fallbackHost: String
-    ): InnerTubeClientProfile {
+    private fun parseClientProfile(obj: JSONObject, searchVer: String): InnerTubeClientProfile {
         val def = InnerTubeClientProfile()
         return InnerTubeClientProfile(
             clientName = obj.optString("clientName").takeIf { it.isNotBlank() } ?: def.clientName,
@@ -185,19 +189,16 @@ object DirectStreamResolver {
             deviceModel = obj.optString("deviceModel").takeIf { it.isNotBlank() } ?: def.deviceModel,
             osName = obj.optString("osName").takeIf { it.isNotBlank() } ?: def.osName,
             osVersion = obj.optString("osVersion").takeIf { it.isNotBlank() } ?: def.osVersion,
-            searchClientVersion = searchVer,
-            fallbackHost = fallbackHost.trimEnd('/')
+            searchClientVersion = searchVer
         )
     }
 
-    /** Pre-fetches YouTube visitorData at app startup so the first song tap is instant. */
     fun warmUp() {
         bgScope.launch {
             getVisitorDataBlocking()
         }
     }
 
-    /** Pre-resolves top videoIds in parallel so tapping play has 0ms URL lookup delay. */
     fun preResolve(videoIds: List<String>, maxCount: Int = 4) {
         if (videoIds.isEmpty() || maxCount <= 0) return
         bgScope.launch {
@@ -213,15 +214,15 @@ object DirectStreamResolver {
         }
     }
 
-    private fun getVisitorDataBlocking(): String? {
+    private fun getVisitorDataBlocking(forceRefresh: Boolean = false): String? {
         val now = System.currentTimeMillis()
         val existing = cachedVisitorData
-        if (!existing.isNullOrBlank() && (now - visitorFetchedAt) < VISITOR_CACHE_TTL_MS) {
+        if (!forceRefresh && !existing.isNullOrBlank() && (now - visitorFetchedAt) < VISITOR_CACHE_TTL_MS) {
             return existing
         }
         synchronized(visitorLock) {
             val again = cachedVisitorData
-            if (!again.isNullOrBlank() && (System.currentTimeMillis() - visitorFetchedAt) < VISITOR_CACHE_TTL_MS) {
+            if (!forceRefresh && !again.isNullOrBlank() && (System.currentTimeMillis() - visitorFetchedAt) < VISITOR_CACHE_TTL_MS) {
                 return again
             }
             return try {
@@ -256,55 +257,59 @@ object DirectStreamResolver {
     }
 
     /**
-     * Resolves a direct GoogleVideo CDN audio stream URL synchronously (for Media3 ResolvingDataSource).
-     * Checks in-memory cache first (0ms), then primary & secondary InnerTube profiles, then fallbacks.
+     * Resolves a direct GoogleVideo CDN audio stream URL synchronously.
+     * Uses primary InnerTube -> built-in IOS InnerTube -> backend fallback.
      */
-    fun resolveStreamUrlBlocking(videoId: String): String {
+    fun resolveStreamUrlBlocking(videoId: String, preferSecondary: Boolean = false): String {
         val now = System.currentTimeMillis()
-        streamCache[videoId]?.let { cached ->
-            if (now - cached.timestampMs < STREAM_CACHE_TTL_MS) {
-                return cached.url
+        if (!preferSecondary) {
+            streamCache[videoId]?.let { cached ->
+                if (now - cached.timestampMs < STREAM_CACHE_TTL_MS) {
+                    return cached.url
+                }
             }
         }
 
         val lock = inFlightLocks.computeIfAbsent(videoId) { Any() }
         synchronized(lock) {
-            streamCache[videoId]?.let { cached ->
-                if (System.currentTimeMillis() - cached.timestampMs < STREAM_CACHE_TTL_MS) {
-                    return cached.url
+            if (!preferSecondary) {
+                streamCache[videoId]?.let { cached ->
+                    if (System.currentTimeMillis() - cached.timestampMs < STREAM_CACHE_TTL_MS) {
+                        return cached.url
+                    }
                 }
             }
 
-            // 1. Primary: Active InnerTube profile (VISIONOS or remotely updated config, ~200ms)
-            val primaryUrl = fetchViaInnerTubeProfile(videoId, activeProfile)
-            if (!primaryUrl.isNullOrBlank()) {
-                if (streamCache.size > 400) streamCache.clear()
-                streamCache[videoId] = CachedStream(primaryUrl, System.currentTimeMillis())
-                return primaryUrl
+            val profiles = if (preferSecondary) {
+                listOf(secondaryProfile, activeProfile)
+            } else {
+                listOf(activeProfile, secondaryProfile)
             }
 
-            // 2. Secondary remote profile (if configured by /api/client-config)
-            secondaryProfile?.let { sec ->
-                val secUrl = fetchViaInnerTubeProfile(videoId, sec)
-                if (!secUrl.isNullOrBlank()) {
-                    streamCache[videoId] = CachedStream(secUrl, System.currentTimeMillis())
-                    return secUrl
+            for (profile in profiles) {
+                val resolved = fetchViaInnerTubeProfile(videoId, profile)
+                if (!resolved.isNullOrBlank()) {
+                    if (streamCache.size > 400) streamCache.clear()
+                    streamCache[videoId] = CachedStream(resolved, System.currentTimeMillis())
+                    return resolved
                 }
             }
 
-            // 3. Fallback: Local/LAN backend if active, else CDN mirror
-            if (ApiConfig.isLocalOrCustomActive()) {
-                val base = ApiConfig.BASE_URL.trimEnd('/')
-                return "$base/api/stream/$videoId"
+            // Refresh visitorData once in case it expired and retry secondary IOS profile
+            getVisitorDataBlocking(forceRefresh = true)
+            fetchViaInnerTubeProfile(videoId, secondaryProfile)?.let { retried ->
+                streamCache[videoId] = CachedStream(retried, System.currentTimeMillis())
+                return retried
             }
 
-            val mirror = activeProfile.fallbackHost.trimEnd('/')
-            return "$mirror/latest_version?id=$videoId&itag=140"
+            // Final fallback to active backend proxy
+            val base = ApiConfig.BASE_URL.trimEnd('/')
+            return "$base/api/stream/$videoId"
         }
     }
 
     private fun fetchViaInnerTubeProfile(videoId: String, profile: InnerTubeClientProfile): String? {
-        val visitor = getVisitorDataBlocking() ?: return null
+        val visitor = getVisitorDataBlocking()
         val t0 = System.currentTimeMillis()
         return try {
             val payload = JSONObject().apply {
@@ -318,7 +323,9 @@ object DirectStreamResolver {
                         put("osVersion", profile.osVersion)
                         put("hl", "en")
                         put("gl", "IN")
-                        put("visitorData", visitor)
+                        if (!visitor.isNullOrBlank()) {
+                            put("visitorData", visitor)
+                        }
                     })
                 })
                 put("videoId", videoId)
@@ -326,14 +333,19 @@ object DirectStreamResolver {
                 put("racyCheckOk", true)
             }
 
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("Content-Type", "application/json")
                 .header("User-Agent", profile.userAgent)
                 .header("X-YouTube-Client-Name", profile.nameId)
                 .header("X-YouTube-Client-Version", profile.clientVersion)
                 .header("Origin", "https://www.youtube.com")
-                .header("X-Goog-Visitor-Id", visitor)
+
+            if (!visitor.isNullOrBlank()) {
+                reqBuilder.header("X-Goog-Visitor-Id", visitor)
+            }
+
+            val req = reqBuilder
                 .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
@@ -379,7 +391,6 @@ object DirectStreamResolver {
             val mime = f.optString("mimeType").lowercase()
             val bitrate = f.optInt("bitrate", 0)
 
-            // itag 140 (128kbps AAC M4A) has universal hardware decoding and instant seek
             if (itag == 140) return url
 
             if (mime.startsWith("audio/")) {

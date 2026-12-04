@@ -34,23 +34,35 @@ class NetworkObserver(private val context: Context) {
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
 
-        connectivityManager.registerNetworkCallback(request, callback)
+        var registered = false
+        try {
+            connectivityManager.registerNetworkCallback(request, callback)
+            registered = true
+        } catch (t: Throwable) {
+            t.printStackTrace()
+        }
 
         // Initial check
-        trySend(checkCurrentConnection())
+        trySend(if (registered) checkCurrentConnection() else true)
 
         awaitClose {
-            try {
-                connectivityManager.unregisterNetworkCallback(callback)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            if (registered) {
+                try {
+                    connectivityManager.unregisterNetworkCallback(callback)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
             }
         }
     }.distinctUntilChanged()
 
     fun checkCurrentConnection(): Boolean {
-        val activeNetwork = connectivityManager.activeNetwork ?: return false
-        val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return try {
+            val activeNetwork = connectivityManager.activeNetwork ?: return false
+            val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork) ?: return false
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            true
+        }
     }
 }

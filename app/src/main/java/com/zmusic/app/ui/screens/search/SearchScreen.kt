@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -366,7 +367,7 @@ fun SearchScreen(
                             )
                         }
 
-                        items(searchResults, key = { it.id }) { song ->
+                        itemsIndexed(searchResults, key = { idx, song -> "${idx}_${song.videoId ?: song.id}" }) { _, song ->
                             SearchResultItem(
                                 song           = song,
                                 isPlaying      = currentSong?.id == song.id,

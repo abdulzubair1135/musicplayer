@@ -101,8 +101,17 @@ app.get('/api/client-config', (req, res) => {
       osName: 'visionOS',
       osVersion: '26.5.23O471'
     },
-    searchClientVersion: '2.20261027.01.00',
-    fallbackHost: 'https://yt.chocolatemoo53.com'
+    secondary: {
+      clientName: 'IOS',
+      clientVersion: '20.03.02',
+      nameId: '5',
+      userAgent: 'com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.2.1.22C161'
+    },
+    searchClientVersion: '2.20261027.01.00'
   });
 });
 

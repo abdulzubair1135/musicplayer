@@ -76,9 +76,9 @@ fun AppSplashScreen(
     LaunchedEffect(Unit) {
         try {
             val player = MediaPlayer.create(context, R.raw.startup_sound)
-            player?.setOnCompletionListener { it.release() }
+            player?.setOnCompletionListener { runCatching { it.release() } }
             player?.start()
-        } catch (e: Exception) {
+        } catch (_: Throwable) {
             // Audio hardware busy or silent mode
         }
 

@@ -378,7 +378,11 @@ fun SettingsScreen(
                 icon = Icons.Default.Share,
                 title = "Share Z-Music App (APK)",
                 subtitle = "Send APK file via WhatsApp, Bluetooth, Nearby Share",
-                onClick = { shareAppApk(context) }
+                onClick = {
+                    scope.launch {
+                        shareAppApk(context)
+                    }
+                }
             )
         }
 
@@ -497,24 +501,28 @@ private fun SettingsItem(
     }
 }
 
-private fun shareAppApk(context: android.content.Context) {
+private suspend fun shareAppApk(context: android.content.Context) {
     try {
-        val appInfo = context.applicationInfo
-        val sourceApk = java.io.File(appInfo.sourceDir)
-        if (!sourceApk.exists()) {
+        val uri = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val appInfo = context.applicationInfo
+            val sourceApk = java.io.File(appInfo.sourceDir)
+            if (!sourceApk.exists()) return@withContext null
+
+            val shareDir = java.io.File(context.cacheDir, "shared_apk").apply { mkdirs() }
+            val shareFile = java.io.File(shareDir, "Z-Music.apk")
+            sourceApk.copyTo(shareFile, overwrite = true)
+
+            androidx.core.content.FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.provider",
+                shareFile
+            )
+        }
+
+        if (uri == null) {
             Toast.makeText(context, "APK file not found", Toast.LENGTH_SHORT).show()
             return
         }
-
-        val shareDir = java.io.File(context.cacheDir, "shared_apk").apply { mkdirs() }
-        val shareFile = java.io.File(shareDir, "Z-Music.apk")
-        sourceApk.copyTo(shareFile, overwrite = true)
-
-        val uri: android.net.Uri = androidx.core.content.FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.provider",
-            shareFile
-        )
 
         val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = "application/vnd.android.package-archive"

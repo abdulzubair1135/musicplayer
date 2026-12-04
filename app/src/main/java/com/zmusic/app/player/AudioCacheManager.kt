@@ -45,21 +45,24 @@ object AudioCacheManager {
     private val activePrecacheKeys = ConcurrentHashMap.newKeySet<String>()
 
     @Synchronized
-    fun getCache(context: Context): SimpleCache {
-        if (simpleCache == null) {
+    fun getCacheOrNull(context: Context): SimpleCache? {
+        if (simpleCache != null) return simpleCache
+        return try {
             val cacheDir = File(context.cacheDir, "zmusic_audio_cache")
             if (!cacheDir.exists()) cacheDir.mkdirs()
             val evictor = LeastRecentlyUsedCacheEvictor(MAX_CACHE_SIZE_BYTES)
-            databaseProvider = StandaloneDatabaseProvider(context)
+            databaseProvider = StandaloneDatabaseProvider(context.applicationContext)
             simpleCache = SimpleCache(cacheDir, evictor, databaseProvider!!)
+            simpleCache
+        } catch (t: Throwable) {
+            Log.e(TAG, "SimpleCache init failed, falling back to uncached stream: ${t.message}", t)
+            null
         }
-        return simpleCache!!
     }
 
     suspend fun getCacheUsageBytes(context: Context): Long = withContext(Dispatchers.IO) {
         try {
-            val cache = getCache(context)
-            cache.cacheSpace.coerceAtLeast(0L)
+            getCacheOrNull(context)?.cacheSpace?.coerceAtLeast(0L) ?: 0L
         } catch (_: Exception) {
             0L
         }
@@ -67,9 +70,11 @@ object AudioCacheManager {
 
     suspend fun clearCache(context: Context): Boolean = withContext(Dispatchers.IO) {
         try {
-            val cache = getCache(context)
-            for (key in cache.keys.toList()) {
-                runCatching { cache.removeResource(key) }
+            val cache = getCacheOrNull(context)
+            if (cache != null) {
+                for (key in cache.keys.toList()) {
+                    runCatching { cache.removeResource(key) }
+                }
             }
             DirectStreamResolver.clearStreamCache()
             true
@@ -106,7 +111,8 @@ object AudioCacheManager {
         return ResolvingDataSource.Factory(baseUpstream, object : ResolvingDataSource.Resolver {
             override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
                 val vid = DirectStreamResolver.extractVideoId(dataSpec.uri) ?: return dataSpec
-                val realUrl = DirectStreamResolver.resolveStreamUrlBlocking(vid)
+                val preferSec = dataSpec.uri.getQueryParameter("fallback") == "1"
+                val realUrl = DirectStreamResolver.resolveStreamUrlBlocking(vid, preferSecondary = preferSec)
                 return dataSpec.buildUpon()
                     .setUri(Uri.parse(realUrl))
                     .setKey(dataSpec.key ?: DirectStreamResolver.cacheKey(vid))
@@ -116,8 +122,8 @@ object AudioCacheManager {
     }
 
     fun getCacheDataSourceFactory(context: Context): DataSource.Factory {
-        val cache = getCache(context)
         val upstreamFactory = createResolvingUpstreamFactory(context)
+        val cache = getCacheOrNull(context) ?: return upstreamFactory
 
         val cacheSink = CacheDataSink.Factory()
             .setCache(cache)
@@ -149,7 +155,7 @@ object AudioCacheManager {
 
             val nextSongs = queue.drop(currentIndex + 1).take(maxSongs)
             if (nextSongs.isEmpty()) return@launch
-            val cache = getCache(context)
+            val cache = getCacheOrNull(context) ?: return@launch
             val resolvingFactory = createResolvingUpstreamFactory(context)
 
             nextSongs.map { song ->

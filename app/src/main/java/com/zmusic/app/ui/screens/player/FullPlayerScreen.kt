@@ -299,7 +299,7 @@ fun FullPlayerScreen(
             // Progress Slider & Timers
             Column(modifier = Modifier.fillMaxWidth()) {
                 Slider(
-                    value = if (duration > 0) currentPosition.toFloat() / duration.toFloat() else 0f,
+                    value = if (duration > 0) (currentPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f,
                     onValueChange = { percent ->
                         isSeeking = true
                         seekPosition = percent * duration.toFloat()

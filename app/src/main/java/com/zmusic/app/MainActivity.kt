@@ -341,7 +341,7 @@ class MainActivity : ComponentActivity() {
                         exit = slideOutVertically(targetOffsetY = { it })
                     ) {
                         currentSong?.let { song ->
-                            val progress = if (duration > 0) playbackPosition.toFloat() / duration.toFloat() else 0f
+                            val progress = if (duration > 0) (playbackPosition.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
                             MiniPlayer(
                                 song = song,
                                 isPlaying = isPlaying,
