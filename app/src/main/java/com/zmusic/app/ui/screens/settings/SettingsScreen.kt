@@ -520,12 +520,14 @@ private fun shareAppApk(context: android.content.Context) {
             type = "application/vnd.android.package-archive"
             putExtra(android.content.Intent.EXTRA_STREAM, uri)
             putExtra(android.content.Intent.EXTRA_SUBJECT, "Z-Music App APK")
-            putExtra(android.content.Intent.EXTRA_TEXT, "Here is the Z-Music app APK! Enjoy clean online music streaming & synced lyrics.")
+            putExtra(android.content.Intent.EXTRA_TEXT, "Install Z-Music App! Fast online music streaming, auto vibe queue & offline cache.")
+            clipData = android.content.ClipData.newRawUri("Z-Music.apk", uri)
             addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
         val chooser = android.content.Intent.createChooser(intent, "Share Z-Music APK via")
         chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        chooser.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
         context.startActivity(chooser)
     } catch (e: Exception) {
         android.util.Log.e("SettingsScreen", "Failed to share APK", e)

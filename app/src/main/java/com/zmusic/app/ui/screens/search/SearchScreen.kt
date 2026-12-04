@@ -10,10 +10,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -63,7 +65,9 @@ fun SearchScreen(
     val scope          = rememberCoroutineScope()
     val keyboard       = LocalSoftwareKeyboardController.current
     val focusManager   = androidx.compose.ui.platform.LocalFocusManager.current
-    val allowLongTracks by com.zmusic.app.data.settings.AppSettings.getInstance(context).allowLongTracks.collectAsState()
+    val appSettings    = remember { com.zmusic.app.data.settings.AppSettings.getInstance(context) }
+    val allowLongTracks by appSettings.allowLongTracks.collectAsState()
+    val searchHistory   by appSettings.searchHistory.collectAsState()
 
     var query          by remember(initialQuery) { mutableStateOf(initialQuery) }
     var searchResults  by remember { mutableStateOf<List<Song>>(emptyList()) }
@@ -122,6 +126,12 @@ fun SearchScreen(
                 .filter { it.videoId != null && SongDownloader.isAlreadyDownloaded(context, it.videoId!!) }
                 .map { it.videoId!! }
                 .toSet()
+
+            // Save to Search History once user settles on a result set for 1.5s
+            if (finalResults.isNotEmpty() && query.trim().length >= 2) {
+                delay(1500)
+                appSettings.addSearchHistory(query)
+            }
         }
     }
 
@@ -234,6 +244,9 @@ fun SearchScreen(
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = {
+                if (query.trim().length >= 2) {
+                    appSettings.addSearchHistory(query)
+                }
                 keyboard?.hide()
                 focusManager.clearFocus()
             }),
@@ -298,24 +311,38 @@ fun SearchScreen(
                         }
                     }
                 }
-                "empty" -> SearchIdleView(isNetworkAvailable, onGenreClick = { selectedGenre ->
-                    focusManager.clearFocus()
-                    keyboard?.hide()
-                    query = when (selectedGenre) {
-                        "Pop" -> "Pop hit songs"
-                        "Bollywood" -> "Bollywood hit songs"
-                        "Phonk" -> "Phonk music"
-                        "English" -> "Trending English songs"
-                        "Lo-Fi" -> "Lo-Fi chill beats"
-                        "EDM" -> "EDM dance hits"
-                        "Punjabi" -> "Punjabi hit songs"
-                        "Romantic" -> "Romantic Hindi songs"
-                        "Rock" -> "Classic rock songs"
-                        "Hip-Hop" -> "Hip Hop rap songs"
-                        else -> "$selectedGenre songs"
+                "empty" -> SearchIdleView(
+                    isNetworkAvailable = isNetworkAvailable,
+                    searchHistory = searchHistory,
+                    onHistoryClick = { selectedQuery ->
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                        query = selectedQuery
+                        appSettings.addSearchHistory(selectedQuery)
+                    },
+                    onRemoveHistoryItem = { item -> appSettings.removeSearchHistoryItem(item) },
+                    onClearHistory = { appSettings.clearSearchHistory() },
+                    onGenreClick = { selectedGenre ->
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                        val resolved = when (selectedGenre) {
+                            "Pop" -> "Pop hit songs"
+                            "Bollywood" -> "Bollywood hit songs"
+                            "Phonk" -> "Phonk music"
+                            "English" -> "Trending English songs"
+                            "Lo-Fi" -> "Lo-Fi chill beats"
+                            "EDM" -> "EDM dance hits"
+                            "Punjabi" -> "Punjabi hit songs"
+                            "Romantic" -> "Romantic Hindi songs"
+                            "Rock" -> "Classic rock songs"
+                            "Hip-Hop" -> "Hip Hop rap songs"
+                            else -> "$selectedGenre songs"
+                        }
+                        query = resolved
+                        appSettings.addSearchHistory(resolved)
+                        keyboard?.hide()
                     }
-                    keyboard?.hide()
-                })
+                )
                 "no_results" -> {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -346,7 +373,10 @@ fun SearchScreen(
                                 isBuffering    = isBuffering && currentSong?.id == song.id,
                                 isDownloaded   = song.videoId != null && downloadedIds.contains(song.videoId),
                                 isDownloading  = song.videoId != null && downloadingIds.contains(song.videoId),
-                                onPlay         = { onPlaySong(song, searchResults) },
+                                onPlay         = {
+                                    if (query.trim().length >= 2) appSettings.addSearchHistory(query)
+                                    onPlaySong(song, searchResults)
+                                },
                                 onDownload     = {
                                     song.videoId?.let { vid ->
                                         if (!downloadedIds.contains(vid) && !downloadingIds.contains(vid)) {
@@ -519,13 +549,83 @@ private fun SearchResultItem(
 
 // ── Idle / welcome state ───────────────────────────────────────────────────────
 @Composable
-private fun SearchIdleView(isNetworkAvailable: Boolean, onGenreClick: (String) -> Unit) {
+private fun SearchIdleView(
+    isNetworkAvailable: Boolean,
+    searchHistory: List<String>,
+    onHistoryClick: (String) -> Unit,
+    onRemoveHistoryItem: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    onGenreClick: (String) -> Unit
+) {
     val genres = listOf("Pop", "Phonk", "Bollywood", "English", "Hip-Hop", "Rock", "Lo-Fi", "EDM", "Punjabi", "Indie")
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp),
     ) {
+        if (searchHistory.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Recent Searches", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                TextButton(
+                    onClick = onClearHistory,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("Clear All", color = PrimaryPurple, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            searchHistory.forEach { term ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onHistoryClick(term) }
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.History,
+                        contentDescription = null,
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = term,
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { onRemoveHistoryItem(term) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Remove from history",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Default.NorthWest,
+                        contentDescription = "Search again",
+                        tint = PrimaryPurple,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
         Text("Browse Top Genres", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Spacer(Modifier.height(12.dp))
         genres.chunked(2).forEach { row ->
@@ -567,6 +667,8 @@ private fun SearchIdleView(isNetworkAvailable: Boolean, onGenreClick: (String) -
                 Text("Offline mode — only local music will appear in search results", color = TextSecondary, fontSize = 12.sp)
             }
         }
+
+        Spacer(Modifier.height(110.dp))
     }
 }
 
